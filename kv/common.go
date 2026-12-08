@@ -17,6 +17,7 @@ const (
 	ErrNoKey       Err = "ErrNoKey"
 	ErrWrongLeader Err = "ErrWrongLeader"
 	ErrTimeout     Err = "ErrTimeout"
+	ErrWrongGroup  Err = "ErrWrongGroup" // key belongs to another shard group
 )
 
 type GetArgs struct {

@@ -40,6 +40,10 @@ type Server struct {
 	lastApplied int
 	waiters     map[int]chan result // log index -> handler waiting for it
 
+	// owns reports whether this replica group is responsible for a key
+	// (nil = all keys). Set once at startup from the static shard map.
+	owns func(key string) bool
+
 	// Stats
 	applied atomic.Int64
 }
@@ -69,14 +73,24 @@ func NewServer(me int, rf *raft.Raft, applyCh chan raft.ApplyMsg, maxRaftState i
 
 func (s *Server) Raft() *raft.Raft { return s.rf }
 
+// SetKeyFilter restricts this group to the keys for which owns returns true.
+// Call before serving requests.
+func (s *Server) SetKeyFilter(owns func(key string) bool) { s.owns = owns }
+
 // Get handles a client read. It goes through the log like a write, so the
 // value returned is never stale (a deposed leader cannot answer reads).
 func (s *Server) Get(args *GetArgs) *GetReply {
+	if s.owns != nil && !s.owns(args.Key) {
+		return &GetReply{Err: ErrWrongGroup, LeaderHint: -1}
+	}
 	err, value := s.submit(op{Kind: opGet, Key: args.Key, ClientID: args.ClientID, Seq: args.Seq})
 	return &GetReply{Err: err, Value: value, LeaderHint: s.rf.LeaderHint()}
 }
 
 func (s *Server) PutAppend(args *PutAppendArgs) *PutAppendReply {
+	if s.owns != nil && !s.owns(args.Key) {
+		return &PutAppendReply{Err: ErrWrongGroup, LeaderHint: -1}
+	}
 	kind := opPut
 	if args.Append {
 		kind = opAppend

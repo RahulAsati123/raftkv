@@ -82,6 +82,16 @@ type Raft struct {
 	applyCond  *sync.Cond
 	replicateC []chan struct{} // per-peer "send now" signal, capacity 1
 	stopC      chan struct{}
+
+	// Group commit. Start appends to the in-memory log and sets unflushed;
+	// the flusher goroutine writes many new entries with one fsync. Writes
+	// to storage are ordered by version under persistMu, so an older encoded
+	// state can never overwrite a newer one.
+	unflushed bool
+	flushC    chan struct{}
+	version   uint64 // incremented for every encoded state (guarded by mu)
+	persistMu sync.Mutex
+	written   uint64 // highest version written to storage (guarded by persistMu)
 }
 
 // New creates a peer and starts its background goroutines. peers are numbered
@@ -102,6 +112,7 @@ func New(me, n int, trans Transport, storage Storage, applyCh chan<- ApplyMsg, c
 		matchIndex: make([]int, n),
 		replicateC: make([]chan struct{}, n),
 		stopC:      make(chan struct{}),
+		flushC:     make(chan struct{}, 1),
 	}
 	rf.applyCond = sync.NewCond(&rf.mu)
 	if err := rf.restore(); err != nil {
@@ -111,6 +122,7 @@ func New(me, n int, trans Transport, storage Storage, applyCh chan<- ApplyMsg, c
 
 	go rf.ticker()
 	go rf.applier()
+	go rf.flusher()
 	for p := 0; p < n; p++ {
 		if p != me {
 			rf.replicateC[p] = make(chan struct{}, 1)
@@ -135,12 +147,15 @@ func (rf *Raft) Start(command []byte) (index, term int, isLeader bool) {
 	}
 	index = rf.lastIndex() + 1
 	rf.log = append(rf.log, LogEntry{Term: rf.currentTerm, Index: index, Command: command})
-	rf.matchIndex[rf.me] = index
-	rf.persist(nil)
-	rf.signalReplicators()
-	if rf.n == 1 {
-		rf.advanceCommit()
+	// Followers may receive the entry before it is on our disk (Raft paper,
+	// section 10.2.1); we count ourselves toward a majority only once the
+	// flusher has made it durable.
+	rf.unflushed = true
+	select {
+	case rf.flushC <- struct{}{}:
+	default:
 	}
+	rf.signalReplicators()
 	return index, rf.currentTerm, true
 }
 
@@ -216,14 +231,72 @@ type persistentState struct {
 // persist saves term, vote and log. Must be called (with mu held) before
 // replying to any RPC or sending any message that depends on the change.
 func (rf *Raft) persist(snapshot []byte) {
+	state, v := rf.encodeState()
+	rf.unflushed = false
+	rf.write(state, snapshot, v)
+	// Everything in the log is now durable, including entries the flusher
+	// had not reached yet.
+	if rf.role == leader && rf.lastIndex() > rf.matchIndex[rf.me] {
+		rf.matchIndex[rf.me] = rf.lastIndex()
+		rf.advanceCommit()
+	}
+}
+
+// encodeState serializes term, vote and log (caller holds mu).
+func (rf *Raft) encodeState() ([]byte, uint64) {
 	var buf bytes.Buffer
 	if err := gob.NewEncoder(&buf).Encode(persistentState{rf.currentTerm, rf.votedFor, rf.log}); err != nil {
 		panic(fmt.Sprintf("raft: encode state: %v", err))
 	}
-	if err := rf.storage.SaveState(buf.Bytes(), snapshot); err != nil {
+	rf.version++
+	return buf.Bytes(), rf.version
+}
+
+// write saves an encoded state unless a newer one was already written.
+// Lock order is mu -> persistMu; the flusher calls it without mu.
+func (rf *Raft) write(state, snapshot []byte, v uint64) {
+	rf.persistMu.Lock()
+	defer rf.persistMu.Unlock()
+	if v <= rf.written {
+		return
+	}
+	if err := rf.storage.SaveState(state, snapshot); err != nil {
 		// Continuing after a failed write could break safety (e.g. voting
 		// twice in one term), so stop the process.
 		panic(fmt.Sprintf("raft: persist: %v", err))
+	}
+	rf.written = v
+}
+
+// flusher implements group commit for the leader: it waits for unflushed
+// entries, writes them all in one storage call outside mu (so Start and
+// replication keep running during the fsync), then lets the leader count
+// its own copy toward the commit majority.
+func (rf *Raft) flusher() {
+	for {
+		select {
+		case <-rf.stopC:
+			return
+		case <-rf.flushC:
+		}
+		rf.mu.Lock()
+		if !rf.unflushed {
+			rf.mu.Unlock()
+			continue
+		}
+		state, v := rf.encodeState()
+		rf.unflushed = false
+		term, last := rf.currentTerm, rf.lastIndex()
+		rf.mu.Unlock()
+
+		rf.write(state, nil, v)
+
+		rf.mu.Lock()
+		if rf.role == leader && rf.currentTerm == term && last > rf.matchIndex[rf.me] {
+			rf.matchIndex[rf.me] = last
+			rf.advanceCommit()
+		}
+		rf.mu.Unlock()
 	}
 }
 
@@ -276,6 +349,9 @@ func (rf *Raft) becomeFollower(term int) {
 }
 
 func (rf *Raft) becomeLeader() {
+	if rf.unflushed {
+		rf.persist(nil) // rare: entries from an earlier leadership not yet flushed
+	}
 	rf.role = leader
 	rf.leaderID = rf.me
 	for p := range rf.nextIndex {
