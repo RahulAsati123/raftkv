@@ -1,0 +1,25 @@
+# One shard group of three replicas.
+#   docker compose -f deploy/docker-compose.yml up --build
+#   docker compose -f deploy/docker-compose.yml run --rm --entrypoint kvctl kv0 -config /etc/raftkv/cluster.json status
+#   docker compose -f deploy/docker-compose.yml kill kv1     # the other two keep serving
+x-replica: &replica
+  build: ..
+  volumes:
+    - ./cluster.docker.json:/etc/raftkv/cluster.json:ro
+services:
+  kv0:
+    <<: *replica
+    command: ["-config", "/etc/raftkv/cluster.json", "-group", "0", "-id", "0", "-data", "/data", "-listen", "0.0.0.0:7000"]
+    volumes: ["./cluster.docker.json:/etc/raftkv/cluster.json:ro", "kv0:/data"]
+  kv1:
+    <<: *replica
+    command: ["-config", "/etc/raftkv/cluster.json", "-group", "0", "-id", "1", "-data", "/data", "-listen", "0.0.0.0:7000"]
+    volumes: ["./cluster.docker.json:/etc/raftkv/cluster.json:ro", "kv1:/data"]
+  kv2:
+    <<: *replica
+    command: ["-config", "/etc/raftkv/cluster.json", "-group", "0", "-id", "2", "-data", "/data", "-listen", "0.0.0.0:7000"]
+    volumes: ["./cluster.docker.json:/etc/raftkv/cluster.json:ro", "kv2:/data"]
+volumes:
+  kv0:
+  kv1:
+  kv2:

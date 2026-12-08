@@ -6,7 +6,6 @@ import (
 	"testing"
 	"time"
 
-	"github.com/RahulAsati123/raftkv/raft"
 )
 
 func randCmd() int { return rand.Int() }
@@ -862,30 +861,4 @@ func TestSnapshotInit(t *testing.T) {
 	}
 	c.one(randCmd(), 3, true)
 	c.end()
-}
-
-// ---------------------------------------------------------------------------
-// Storage
-
-func TestFileStorageRoundTrip(t *testing.T) {
-	dir := t.TempDir()
-	s, err := raft.OpenFileStorage(dir)
-	if err != nil {
-		t.Fatal(err)
-	}
-	if err := s.SaveState([]byte("state-1"), []byte("snap-1")); err != nil {
-		t.Fatal(err)
-	}
-	if err := s.SaveState([]byte("state-2"), nil); err != nil { // keeps snap-1
-		t.Fatal(err)
-	}
-	s2, err := raft.OpenFileStorage(dir)
-	if err != nil {
-		t.Fatal(err)
-	}
-	st, _ := s2.ReadState()
-	sn, _ := s2.ReadSnapshot()
-	if string(st) != "state-2" || string(sn) != "snap-1" {
-		t.Fatalf("got %q / %q", st, sn)
-	}
 }

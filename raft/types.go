@@ -75,17 +75,6 @@ type Transport interface {
 	InstallSnapshot(ctx context.Context, peer int, args *InstallSnapshotArgs) (*InstallSnapshotReply, error)
 }
 
-// Storage durably saves Raft's state and the service's snapshot. SaveState
-// must be atomic: after a crash, ReadState and ReadSnapshot return either the
-// old pair or the new pair, never a mix.
-type Storage interface {
-	// SaveState stores state and, if snapshot is non-nil, replaces the snapshot.
-	SaveState(state []byte, snapshot []byte) error
-	ReadState() ([]byte, error)
-	ReadSnapshot() ([]byte, error)
-	StateSize() int
-}
-
 // ApplyMsg is delivered on the apply channel, in log order, once an entry is
 // committed (CommandValid) or when the service must reset itself from a
 // snapshot (SnapshotValid).

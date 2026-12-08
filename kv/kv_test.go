@@ -178,7 +178,7 @@ func (c *cluster) maxPersistedSize() int {
 	defer c.mu.Unlock()
 	max := 0
 	for _, st := range c.storages {
-		if s := st.StateSize(); s > max {
+		if s := st.Size(); s > max {
 			max = s
 		}
 	}

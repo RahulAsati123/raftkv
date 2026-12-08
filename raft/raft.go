@@ -1,9 +1,7 @@
 package raft
 
 import (
-	"bytes"
 	"context"
-	"encoding/gob"
 	"fmt"
 	"log"
 	"math/rand"
@@ -83,15 +81,25 @@ type Raft struct {
 	replicateC []chan struct{} // per-peer "send now" signal, capacity 1
 	stopC      chan struct{}
 
-	// Group commit. Start appends to the in-memory log and sets unflushed;
-	// the flusher goroutine writes many new entries with one fsync. Writes
-	// to storage are ordered by version under persistMu, so an older encoded
-	// state can never overwrite a newer one.
-	unflushed bool
-	flushC    chan struct{}
-	version   uint64 // incremented for every encoded state (guarded by mu)
-	persistMu sync.Mutex
-	written   uint64 // highest version written to storage (guarded by persistMu)
+	// Durability. Every change to term, vote or log is queued as a WAL Record
+	// while mu is held, so queue order is mutation order. The writer goroutine
+	// appends everything queued with one fsync (group commit). RPC handlers
+	// wait for their records before replying. The leader does not wait in
+	// Start: it counts its own copy toward a majority once the record is
+	// durable (Raft paper, section 10.2.1).
+	qMu            sync.Mutex
+	qCond          *sync.Cond // broadcast (with qMu held) when durable advances
+	queue          []Record
+	enqueued       uint64 // version of the newest queued record
+	durable        uint64 // version of the newest record on disk
+	writeC         chan struct{}
+	durableC       chan struct{}
+	pendingAppends []pendingAppend // leader entries waiting to be durable (guarded by mu)
+}
+
+type pendingAppend struct {
+	version     uint64
+	index, term int
 }
 
 // New creates a peer and starts its background goroutines. peers are numbered
@@ -112,9 +120,11 @@ func New(me, n int, trans Transport, storage Storage, applyCh chan<- ApplyMsg, c
 		matchIndex: make([]int, n),
 		replicateC: make([]chan struct{}, n),
 		stopC:      make(chan struct{}),
-		flushC:     make(chan struct{}, 1),
+		writeC:     make(chan struct{}, 1),
+		durableC:   make(chan struct{}, 1),
 	}
 	rf.applyCond = sync.NewCond(&rf.mu)
+	rf.qCond = sync.NewCond(&rf.qMu)
 	if err := rf.restore(); err != nil {
 		return nil, err
 	}
@@ -122,7 +132,8 @@ func New(me, n int, trans Transport, storage Storage, applyCh chan<- ApplyMsg, c
 
 	go rf.ticker()
 	go rf.applier()
-	go rf.flusher()
+	go rf.writer()
+	go rf.durableNotifier()
 	for p := 0; p < n; p++ {
 		if p != me {
 			rf.replicateC[p] = make(chan struct{}, 1)
@@ -147,14 +158,10 @@ func (rf *Raft) Start(command []byte) (index, term int, isLeader bool) {
 	}
 	index = rf.lastIndex() + 1
 	rf.log = append(rf.log, LogEntry{Term: rf.currentTerm, Index: index, Command: command})
-	// Followers may receive the entry before it is on our disk (Raft paper,
-	// section 10.2.1); we count ourselves toward a majority only once the
-	// flusher has made it durable.
-	rf.unflushed = true
-	select {
-	case rf.flushC <- struct{}{}:
-	default:
-	}
+	// Followers may receive the entry before it is on our disk; we count
+	// ourselves toward a majority only once the writer has made it durable.
+	v := rf.enqueue(Record{Kind: RecordEntries, Entries: []LogEntry{rf.log[len(rf.log)-1]}})
+	rf.pendingAppends = append(rf.pendingAppends, pendingAppend{v, index, rf.currentTerm})
 	rf.signalReplicators()
 	return index, rf.currentTerm, true
 }
@@ -180,20 +187,33 @@ func (rf *Raft) LeaderHint() int {
 // including index, so the log up to there can be thrown away.
 func (rf *Raft) Snapshot(index int, snapshot []byte) {
 	rf.mu.Lock()
-	defer rf.mu.Unlock()
 	if index <= rf.snapIndex() || index > rf.commitIndex {
+		rf.mu.Unlock()
 		return
 	}
 	term := rf.entry(index).Term
+	rf.mu.Unlock()
+
+	// Write the (possibly large) snapshot file without holding mu.
+	if err := rf.storage.SaveSnapshot(index, term, snapshot); err != nil {
+		panic(fmt.Sprintf("raft: save snapshot: %v", err))
+	}
+
+	rf.mu.Lock()
+	defer rf.mu.Unlock()
+	// An InstallSnapshot may have moved things on while mu was released.
+	if index <= rf.snapIndex() || index > rf.lastIndex() || rf.entry(index).Term != term {
+		return
+	}
 	rf.log = append([]LogEntry{{Index: index, Term: term}}, rf.log[index-rf.snapIndex()+1:]...)
 	rf.snapshot = snapshot
-	rf.persist(snapshot)
+	rf.enqueue(Record{Kind: RecordSnapshot, SnapIndex: index, SnapTerm: term})
 	rf.debugf("snapshot through index %d (term %d)", index, term)
 }
 
 // PersistedSize is the size of the durable Raft state; the service compares
 // it against its limit to decide when to snapshot.
-func (rf *Raft) PersistedSize() int { return rf.storage.StateSize() }
+func (rf *Raft) PersistedSize() int { return rf.storage.Size() }
 
 // Kill stops the peer's goroutines. Further RPCs are rejected.
 func (rf *Raft) Kill() {
@@ -202,6 +222,9 @@ func (rf *Raft) Kill() {
 		rf.mu.Lock()
 		rf.applyCond.Broadcast()
 		rf.mu.Unlock()
+		rf.qMu.Lock()
+		rf.qCond.Broadcast()
+		rf.qMu.Unlock()
 	}
 }
 
@@ -222,114 +245,134 @@ func (rf *Raft) entry(index int) LogEntry { return rf.log[index-rf.snapIndex()] 
 // ---------------------------------------------------------------------------
 // Persistence
 
-type persistentState struct {
-	CurrentTerm int
-	VotedFor    int
-	Log         []LogEntry
+// enqueue queues records for the writer (caller holds mu) and returns the
+// version to pass to waitDurable.
+func (rf *Raft) enqueue(recs ...Record) uint64 {
+	rf.qMu.Lock()
+	rf.queue = append(rf.queue, recs...)
+	rf.enqueued++
+	v := rf.enqueued
+	rf.qMu.Unlock()
+	select {
+	case rf.writeC <- struct{}{}:
+	default:
+	}
+	return v
 }
 
-// persist saves term, vote and log. Must be called (with mu held) before
-// replying to any RPC or sending any message that depends on the change.
-func (rf *Raft) persist(snapshot []byte) {
-	state, v := rf.encodeState()
-	rf.unflushed = false
-	rf.write(state, snapshot, v)
-	// Everything in the log is now durable, including entries the flusher
-	// had not reached yet.
-	if rf.role == leader && rf.lastIndex() > rf.matchIndex[rf.me] {
-		rf.matchIndex[rf.me] = rf.lastIndex()
-		rf.advanceCommit()
+func (rf *Raft) hardState() Record {
+	return Record{Kind: RecordHardState, HardState: HardState{Term: rf.currentTerm, VotedFor: rf.votedFor}}
+}
+
+// waitDurable blocks until version v is on disk. Callers hold mu: they must
+// not reply or act before the change is durable (a vote, or entries the
+// leader will count as replicated). The writer never takes mu, so this
+// cannot deadlock.
+func (rf *Raft) waitDurable(v uint64) {
+	rf.qMu.Lock()
+	defer rf.qMu.Unlock()
+	for rf.durable < v && !rf.killed() {
+		rf.qCond.Wait()
 	}
 }
 
-// encodeState serializes term, vote and log (caller holds mu).
-func (rf *Raft) encodeState() ([]byte, uint64) {
-	var buf bytes.Buffer
-	if err := gob.NewEncoder(&buf).Encode(persistentState{rf.currentTerm, rf.votedFor, rf.log}); err != nil {
-		panic(fmt.Sprintf("raft: encode state: %v", err))
+// saveBeforeReply makes term/vote changes and log entries from fromIndex
+// onward (if fromIndex > 0) durable. RPC handlers call it before replying.
+func (rf *Raft) saveBeforeReply(oldTerm, oldVote, fromIndex int) {
+	var recs []Record
+	if oldTerm != rf.currentTerm || oldVote != rf.votedFor {
+		recs = append(recs, rf.hardState())
 	}
-	rf.version++
-	return buf.Bytes(), rf.version
+	if fromIndex > 0 && fromIndex <= rf.lastIndex() {
+		es := make([]LogEntry, rf.lastIndex()-fromIndex+1)
+		copy(es, rf.log[fromIndex-rf.snapIndex():])
+		recs = append(recs, Record{Kind: RecordEntries, Entries: es})
+	}
+	if len(recs) > 0 {
+		rf.waitDurable(rf.enqueue(recs...))
+	}
 }
 
-// write saves an encoded state unless a newer one was already written.
-// Lock order is mu -> persistMu; the flusher calls it without mu.
-func (rf *Raft) write(state, snapshot []byte, v uint64) {
-	rf.persistMu.Lock()
-	defer rf.persistMu.Unlock()
-	if v <= rf.written {
-		return
-	}
-	if err := rf.storage.SaveState(state, snapshot); err != nil {
-		// Continuing after a failed write could break safety (e.g. voting
-		// twice in one term), so stop the process.
-		panic(fmt.Sprintf("raft: persist: %v", err))
-	}
-	rf.written = v
-}
-
-// flusher implements group commit for the leader: it waits for unflushed
-// entries, writes them all in one storage call outside mu (so Start and
-// replication keep running during the fsync), then lets the leader count
-// its own copy toward the commit majority.
-func (rf *Raft) flusher() {
+// writer is the only goroutine that writes the log. Everything queued since
+// its last write goes out in one storage call (one fsync).
+func (rf *Raft) writer() {
 	for {
 		select {
 		case <-rf.stopC:
 			return
-		case <-rf.flushC:
+		case <-rf.writeC:
 		}
-		rf.mu.Lock()
-		if !rf.unflushed {
-			rf.mu.Unlock()
+		rf.qMu.Lock()
+		batch, top := rf.queue, rf.enqueued
+		rf.queue = nil
+		rf.qMu.Unlock()
+		if len(batch) == 0 {
 			continue
 		}
-		state, v := rf.encodeState()
-		rf.unflushed = false
-		term, last := rf.currentTerm, rf.lastIndex()
-		rf.mu.Unlock()
+		if err := rf.storage.Write(batch); err != nil {
+			// Continuing after a failed write could break safety (e.g. voting
+			// twice in one term), so stop the process.
+			panic(fmt.Sprintf("raft: write to storage: %v", err))
+		}
+		rf.qMu.Lock()
+		rf.durable = top
+		rf.qCond.Broadcast()
+		rf.qMu.Unlock()
+		select {
+		case rf.durableC <- struct{}{}:
+		default:
+		}
+	}
+}
 
-		rf.write(state, nil, v)
+// durableNotifier lets the leader count its own copy of entries that are now
+// on disk. It is separate from writer because it needs mu, which a handler
+// waiting in waitDurable may be holding.
+func (rf *Raft) durableNotifier() {
+	for {
+		select {
+		case <-rf.stopC:
+			return
+		case <-rf.durableC:
+		}
+		rf.qMu.Lock()
+		v := rf.durable
+		rf.qMu.Unlock()
 
 		rf.mu.Lock()
-		if rf.role == leader && rf.currentTerm == term && last > rf.matchIndex[rf.me] {
-			rf.matchIndex[rf.me] = last
+		n := 0
+		for _, p := range rf.pendingAppends {
+			if p.version > v {
+				break
+			}
+			if rf.role == leader && rf.currentTerm == p.term && p.index > rf.matchIndex[rf.me] {
+				rf.matchIndex[rf.me] = p.index
+			}
+			n++
+		}
+		rf.pendingAppends = rf.pendingAppends[n:]
+		if n > 0 && rf.role == leader {
 			rf.advanceCommit()
 		}
 		rf.mu.Unlock()
 	}
 }
 
-// persistIfChanged saves state only if the term, vote or log changed, so
-// followers do not write to disk on every heartbeat.
-func (rf *Raft) persistIfChanged(oldTerm, oldVote int, logChanged bool) {
-	if logChanged || oldTerm != rf.currentTerm || oldVote != rf.votedFor {
-		rf.persist(nil)
-	}
-}
-
 func (rf *Raft) restore() error {
-	data, err := rf.storage.ReadState()
+	st, err := rf.storage.Load()
 	if err != nil {
 		return err
 	}
-	if len(data) > 0 {
-		var ps persistentState
-		if err := gob.NewDecoder(bytes.NewReader(data)).Decode(&ps); err != nil {
-			return fmt.Errorf("raft: decode state: %w", err)
-		}
-		rf.currentTerm, rf.votedFor, rf.log = ps.CurrentTerm, ps.VotedFor, ps.Log
-	}
-	if rf.snapshot, err = rf.storage.ReadSnapshot(); err != nil {
-		return err
-	}
-	if rf.snapIndex() > 0 {
+	rf.currentTerm, rf.votedFor = st.HardState.Term, st.HardState.VotedFor
+	rf.log = append([]LogEntry{{Index: st.SnapIndex, Term: st.SnapTerm}}, st.Entries...)
+	rf.snapshot = st.Snapshot
+	if st.SnapIndex > 0 {
 		// The service restarts empty; hand it the snapshot first.
 		rf.pendingSnap = &ApplyMsg{
 			SnapshotValid: true, Snapshot: rf.snapshot,
-			SnapshotIndex: rf.snapIndex(), SnapshotTerm: rf.snapTerm(),
+			SnapshotIndex: st.SnapIndex, SnapshotTerm: st.SnapTerm,
 		}
-		rf.commitIndex = rf.snapIndex()
+		rf.commitIndex = st.SnapIndex
 	}
 	return nil
 }
@@ -349,16 +392,15 @@ func (rf *Raft) becomeFollower(term int) {
 }
 
 func (rf *Raft) becomeLeader() {
-	if rf.unflushed {
-		rf.persist(nil) // rare: entries from an earlier leadership not yet flushed
-	}
 	rf.role = leader
 	rf.leaderID = rf.me
 	for p := range rf.nextIndex {
 		rf.nextIndex[p] = rf.lastIndex() + 1
 		rf.matchIndex[p] = 0
 	}
-	rf.matchIndex[rf.me] = rf.lastIndex()
+	// Our own entries count toward a majority only once known durable; only
+	// current-term entries are counted directly anyway (see advanceCommit).
+	rf.matchIndex[rf.me] = 0
 	rf.debugf("-> LEADER (term %d, last index %d)", rf.currentTerm, rf.lastIndex())
 	rf.signalReplicators() // assert leadership right away
 }
@@ -459,7 +501,7 @@ func (rf *Raft) startElection() {
 	rf.currentTerm++
 	rf.votedFor = rf.me
 	rf.leaderID = -1
-	rf.persist(nil)
+	rf.waitDurable(rf.enqueue(rf.hardState())) // never vote twice in one term
 	rf.resetElectionTimer()
 	term := rf.currentTerm
 	args := &RequestVoteArgs{Term: term, CandidateID: rf.me, LastLogIndex: rf.lastIndex(), LastLogTerm: rf.lastTerm()}
@@ -485,7 +527,7 @@ func (rf *Raft) startElection() {
 			defer rf.mu.Unlock()
 			if reply.Term > rf.currentTerm {
 				rf.becomeFollower(reply.Term)
-				rf.persist(nil)
+				rf.enqueue(rf.hardState())
 				return
 			}
 			if rf.role != candidate || rf.currentTerm != term || !reply.VoteGranted {
@@ -507,7 +549,7 @@ func (rf *Raft) HandleRequestVote(args *RequestVoteArgs) *RequestVoteReply {
 	if rf.killed() {
 		return reply
 	}
-	defer rf.persistIfChanged(rf.currentTerm, rf.votedFor, false)
+	defer rf.saveBeforeReply(rf.currentTerm, rf.votedFor, 0)
 	if args.Term > rf.currentTerm {
 		rf.becomeFollower(args.Term)
 	}
@@ -598,7 +640,7 @@ func (rf *Raft) replicateOnce(p int) bool {
 	defer rf.mu.Unlock()
 	if reply.Term > rf.currentTerm {
 		rf.becomeFollower(reply.Term)
-		rf.persist(nil)
+		rf.enqueue(rf.hardState())
 		return false
 	}
 	if rf.role != leader || rf.currentTerm != term {
@@ -667,8 +709,8 @@ func (rf *Raft) HandleAppendEntries(args *AppendEntriesArgs) *AppendEntriesReply
 	if rf.killed() {
 		return reply
 	}
-	logChanged := false
-	defer func(term, vote int) { rf.persistIfChanged(term, vote, logChanged) }(rf.currentTerm, rf.votedFor)
+	fromIndex := 0 // first log index changed, if any
+	defer func(term, vote int) { rf.saveBeforeReply(term, vote, fromIndex) }(rf.currentTerm, rf.votedFor)
 	if args.Term < rf.currentTerm {
 		reply.Term = rf.currentTerm
 		return reply
@@ -715,7 +757,7 @@ func (rf *Raft) HandleAppendEntries(args *AppendEntriesArgs) *AppendEntriesReply
 			rf.log = rf.log[:idx-rf.snapIndex()]
 		}
 		rf.log = append(rf.log, entries[i:]...)
-		logChanged = true
+		fromIndex = idx
 		break
 	}
 
@@ -756,7 +798,7 @@ func (rf *Raft) sendSnapshot(p int) bool {
 	defer rf.mu.Unlock()
 	if reply.Term > rf.currentTerm {
 		rf.becomeFollower(reply.Term)
-		rf.persist(nil)
+		rf.enqueue(rf.hardState())
 		return false
 	}
 	if rf.role != leader || rf.currentTerm != term {
@@ -790,7 +832,7 @@ func (rf *Raft) HandleInstallSnapshot(args *InstallSnapshotArgs) *InstallSnapsho
 	reply.Term = rf.currentTerm
 
 	if args.LastIncludedIndex <= rf.snapIndex() {
-		rf.persistIfChanged(oldTerm, oldVote, false)
+		rf.saveBeforeReply(oldTerm, oldVote, 0)
 		return reply // we already have this much (or more)
 	}
 	// Keep the entries after the snapshot if our log agrees with it there;
@@ -805,7 +847,15 @@ func (rf *Raft) HandleInstallSnapshot(args *InstallSnapshotArgs) *InstallSnapsho
 	if args.LastIncludedIndex > rf.commitIndex {
 		rf.commitIndex = args.LastIncludedIndex
 	}
-	rf.persist(args.Data)
+	if err := rf.storage.SaveSnapshot(args.LastIncludedIndex, args.LastIncludedTerm, args.Data); err != nil {
+		panic(fmt.Sprintf("raft: save snapshot: %v", err))
+	}
+	var recs []Record // in mutation order: the term changed first
+	if oldTerm != rf.currentTerm || oldVote != rf.votedFor {
+		recs = append(recs, rf.hardState())
+	}
+	recs = append(recs, Record{Kind: RecordSnapshot, SnapIndex: args.LastIncludedIndex, SnapTerm: args.LastIncludedTerm})
+	rf.waitDurable(rf.enqueue(recs...))
 	rf.pendingSnap = &ApplyMsg{
 		SnapshotValid: true, Snapshot: args.Data,
 		SnapshotIndex: args.LastIncludedIndex, SnapshotTerm: args.LastIncludedTerm,
