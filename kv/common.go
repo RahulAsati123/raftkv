@@ -117,3 +117,19 @@ func decodeOp(b []byte) (op, error) {
 	}
 	return o, nil
 }
+
+// DescribeCommand renders a log command for display, e.g. `put(x, 1)`.
+func DescribeCommand(b []byte) string {
+	o, err := decodeOp(b)
+	if err != nil {
+		return "?"
+	}
+	switch o.Kind {
+	case opGet:
+		return "get(" + o.Key + ")"
+	case opPut:
+		return "put(" + o.Key + ", " + o.Value + ")"
+	default:
+		return "append(" + o.Key + ", " + o.Value + ")"
+	}
+}

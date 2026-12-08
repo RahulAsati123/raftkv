@@ -50,6 +50,21 @@ type Network struct {
 
 	rpcCount  atomic.Int64
 	byteCount atomic.Int64
+
+	observer func(Event)
+}
+
+// Event describes one finished call, for visualizations.
+type Event struct {
+	From, To, Method string
+	Delivered        bool // false if the request or reply was lost
+}
+
+// SetObserver registers f to be called after every call completes.
+func (n *Network) SetObserver(f func(Event)) {
+	n.mu.Lock()
+	defer n.mu.Unlock()
+	n.observer = f
 }
 
 func New() *Network {
@@ -122,8 +137,14 @@ func (n *Network) ByteCount() int64 { return n.byteCount.Load() }
 // Call sends method(args) from node `from` to server `to` and decodes the
 // result into reply. It returns ErrUnreachable if either side is
 // disconnected, the target is down, or the message is dropped.
-func (n *Network) Call(ctx context.Context, from, to, method string, args, reply any) error {
+func (n *Network) Call(ctx context.Context, from, to, method string, args, reply any) (err error) {
 	n.rpcCount.Add(1)
+	n.mu.Lock()
+	obs := n.observer
+	n.mu.Unlock()
+	if obs != nil {
+		defer func() { obs(Event{From: from, To: to, Method: method, Delivered: err == nil}) }()
+	}
 	req, err := encode(args)
 	if err != nil {
 		return err

@@ -21,6 +21,18 @@ under crashes, network partitions and message loss.
   one replica:  gRPC server ─▶ kv.Server (state machine, dedup) ─▶ raft.Raft ─▶ WAL + snapshot on disk
 ```
 
+## Live demo
+
+**[rahulasati123.github.io/raftkv](https://rahulasati123.github.io/raftkv/)**: a five-server cluster running in your
+browser. It is the real `raft` and `kv` packages compiled to WebAssembly, on the simulated network from the
+tests, with timings slowed about 10x so you can watch. Crash servers, partition the network, turn on message
+loss, and write keys while it happens.
+
+[![raftkv demo: the old leader S3 is cut off in a minority with uncommitted entries, while S2 leads the majority and commits](docs/demo.png)](https://rahulasati123.github.io/raftkv/)
+
+*Above: the leader S3 was partitioned with S4. S3 still thinks it leads (term 1) and accepts writes it can
+never commit (dashed). The other three elected S2 for term 2, which committed `color=blue`.*
+
 ## Features
 
 - **Raft from scratch** (`raft/`): leader election, log replication with the
@@ -65,6 +77,13 @@ GROUP  REPLICA  ADDRESS                ROLE      TERM   APPLIED OPS  RAFT STATE
 0      2        127.0.0.1:7002         LEADER    1      0            163 bytes
 1      0        127.0.0.1:7003         follower  1      2            283 bytes
 ...
+```
+
+Run the browser demo locally:
+
+```bash
+scripts/build-demo.sh
+python3 -m http.server -d demo/site 8080     # then open http://localhost:8080
 ```
 
 ## Testing

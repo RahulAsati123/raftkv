@@ -249,3 +249,14 @@ func (s *Server) Kill() {
 }
 
 func (s *Server) killed() bool { return atomic.LoadInt32(&s.dead) == 1 }
+
+// Data returns a copy of this replica's key-value map.
+func (s *Server) Data() map[string]string {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	out := make(map[string]string, len(s.data))
+	for k, v := range s.data {
+		out[k] = v
+	}
+	return out
+}

@@ -1,0 +1,130 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>raftkv: live Raft demo</title>
+<meta name="description" content="A five-server Raft cluster running in your browser: the real Go code compiled to WebAssembly. Crash servers, split the network, and watch it stay consistent.">
+<style>
+  :root {
+    --bg: #f6f7f9; --panel: #fff; --ink: #1b1f24; --muted: #5d6673; --line: #dfe3e8;
+    --leader: #d99a00; --follower: #2f6fde; --candidate: #e0692b; --dead: #9aa3ad;
+    --ok: #1f8a4c; --bad: #c9372c; --snap: #7b4fd6; --client: #1f8a4c;
+  }
+  * { box-sizing: border-box; }
+  body { margin: 0; font: 14px/1.45 system-ui, -apple-system, "Segoe UI", Roboto, sans-serif; color: var(--ink); background: var(--bg); }
+  header { padding: 18px 24px 10px; max-width: 1280px; margin: 0 auto; }
+  header h1 { margin: 0; font-size: 22px; }
+  header p { margin: 4px 0 0; color: var(--muted); }
+  header a { color: var(--follower); }
+  main { display: grid; grid-template-columns: minmax(0, 1.55fr) minmax(300px, 1fr); gap: 16px; padding: 8px 24px 24px; max-width: 1280px; margin: 0 auto; }
+  @media (max-width: 900px) { main { grid-template-columns: 1fr; } }
+  .panel { background: var(--panel); border: 1px solid var(--line); border-radius: 10px; padding: 14px 16px; }
+  .panel h2 { margin: 0 0 10px; font-size: 15px; }
+  #ring { width: 100%; height: auto; display: block; }
+  .legend { display: flex; flex-wrap: wrap; gap: 6px 14px; color: var(--muted); font-size: 12px; margin-top: 4px; }
+  .legend span::before { content: ""; display: inline-block; width: 9px; height: 9px; border-radius: 50%; margin-right: 5px; background: var(--c); vertical-align: -1px; }
+  .nodes { display: grid; grid-template-columns: repeat(5, minmax(0, 1fr)); gap: 8px; margin-top: 12px; }
+  @media (max-width: 700px) { .nodes { grid-template-columns: repeat(2, minmax(0, 1fr)); } }
+  .card { border: 1px solid var(--line); border-radius: 8px; padding: 8px; font-size: 12px; min-height: 150px; }
+  .card h3 { margin: 0 0 4px; font-size: 13px; display: flex; justify-content: space-between; align-items: center; }
+  .badge { font-size: 10px; font-weight: 700; letter-spacing: .04em; padding: 1px 6px; border-radius: 99px; color: #fff; background: var(--c); text-transform: uppercase; }
+  .meta { color: var(--muted); }
+  .log { display: flex; flex-wrap: wrap; gap: 2px; margin: 6px 0; }
+  .log i { display: inline-block; min-width: 18px; padding: 1px 2px; border-radius: 3px; font-style: normal; font-size: 10px; text-align: center; color: #fff; background: var(--c); }
+  .log i.uncommitted { opacity: .45; outline: 1px dashed #000; outline-offset: -1px; }
+  .log i.snap { background: var(--snap); }
+  .data { font-family: ui-monospace, Menlo, monospace; font-size: 11px; word-break: break-all; }
+  .card .actions { display: flex; gap: 4px; margin-top: 6px; flex-wrap: wrap; }
+  button { font: inherit; font-size: 12px; padding: 5px 9px; border-radius: 6px; border: 1px solid var(--line); background: #fff; cursor: pointer; }
+  button:hover { border-color: #b8c0ca; background: #f3f5f7; }
+  button.primary { background: var(--follower); border-color: var(--follower); color: #fff; }
+  button.primary:hover { background: #255bb8; }
+  button.danger { color: var(--bad); }
+  .row { display: flex; gap: 6px; margin-bottom: 8px; flex-wrap: wrap; }
+  input[type=text] { font: inherit; padding: 5px 8px; border: 1px solid var(--line); border-radius: 6px; min-width: 0; flex: 1; }
+  .side { display: flex; flex-direction: column; gap: 16px; }
+  .results, .narration { list-style: none; margin: 0; padding: 0; max-height: 210px; overflow: auto; font-size: 12px; }
+  .results li, .narration li { padding: 3px 0; border-bottom: 1px solid #f0f2f4; }
+  .narration { max-height: 300px; }
+  .narration time { color: var(--muted); margin-right: 6px; font-variant-numeric: tabular-nums; }
+  .pending { color: var(--candidate); }
+  .done { color: var(--ok); }
+  .hint { color: var(--muted); font-size: 12px; margin: 0 0 8px; }
+  label.toggle { display: inline-flex; align-items: center; gap: 6px; font-size: 12px; }
+  #loading { position: fixed; inset: 0; display: grid; place-items: center; background: rgba(246,247,249,.92); font-size: 15px; z-index: 5; }
+  .tips { margin: 0; padding-left: 18px; color: var(--muted); font-size: 12px; }
+  .tips li { margin: 2px 0; }
+  footer { text-align: center; color: var(--muted); font-size: 12px; padding-bottom: 20px; }
+</style>
+</head>
+<body>
+<div id="loading">Starting five Raft servers in your browser…</div>
+<header>
+  <h1>raftkv: a live Raft cluster in your browser</h1>
+  <p>Five servers running the real <a href="https://github.com/RahulAsati123/raftkv">raftkv</a> Go code, compiled to WebAssembly and slowed down so you can watch.
+     Crash servers, split the network, and see the data stay consistent.</p>
+</header>
+<main>
+  <section class="panel">
+    <h2>Cluster</h2>
+    <svg id="ring" viewBox="0 0 640 400" role="img" aria-label="Five Raft servers arranged in a ring, with messages moving between them"></svg>
+    <div class="legend">
+      <span style="--c:var(--leader)">leader</span>
+      <span style="--c:var(--follower)">follower</span>
+      <span style="--c:var(--candidate)">candidate</span>
+      <span style="--c:var(--dead)">crashed</span>
+      <span style="--c:var(--follower)">AppendEntries message</span>
+      <span style="--c:var(--candidate)">RequestVote message</span>
+      <span style="--c:var(--snap)">InstallSnapshot message</span>
+      <span style="--c:var(--client)">client request</span>
+      <span style="--c:var(--bad)">lost message</span>
+    </div>
+    <div class="nodes" id="nodes"></div>
+    <p class="hint" style="margin-top:8px">Log boxes show <b>index</b>, colored by term. Faded, dashed boxes are not committed yet. Purple is the snapshot point: older entries were compacted away.</p>
+  </section>
+
+  <div class="side">
+    <section class="panel">
+      <h2>Client</h2>
+      <div class="row">
+        <input type="text" id="key" value="color" aria-label="key">
+        <input type="text" id="value" value="blue" aria-label="value">
+      </div>
+      <div class="row">
+        <button class="primary" id="put">Put</button>
+        <button id="append">Append</button>
+        <button id="get">Get</button>
+        <button id="writes">10 random writes</button>
+      </div>
+      <ul class="results" id="results"></ul>
+    </section>
+
+    <section class="panel">
+      <h2>Break things</h2>
+      <div class="row">
+        <button class="danger" id="crashLeader">Crash the leader</button>
+        <button class="danger" id="partitionLeader">Partition leader into minority</button>
+        <button id="heal">Heal network</button>
+      </div>
+      <label class="toggle"><input type="checkbox" id="unreliable"> Unreliable network (drop 10% of messages, add delay)</label>
+      <ul class="tips">
+        <li>Crash the leader: a follower times out, starts an election and takes over.</li>
+        <li>Partition the leader with one follower, then Put: the old leader accepts writes it can never commit (dashed boxes), while the other three elect a new leader and commit. Heal, and the stale entries are replaced.</li>
+        <li>Progress needs a majority of all five servers (3), counting only ones that are up and reachable. Crash two: writes still work. Crash three: writes wait until one comes back.</li>
+        <li>Crash a server, do 10 random writes, restart it: it catches up, via a snapshot if its log fell too far behind.</li>
+      </ul>
+    </section>
+
+    <section class="panel">
+      <h2>What's happening</h2>
+      <ul class="narration" id="narration"></ul>
+    </section>
+  </div>
+</main>
+<footer>raftkv · <a href="https://github.com/RahulAsati123/raftkv">source on GitHub</a> · timings slowed about 10× for viewing</footer>
+
+<script src="wasm_exec.js"></script>
+<script src="app.js"></script>
+</body>
+</html>

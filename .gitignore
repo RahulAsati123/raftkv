@@ -4,3 +4,5 @@ bin/
 data/
 run/
 cluster.json
+demo/site/raftkv.wasm
+demo/site/wasm_exec.js

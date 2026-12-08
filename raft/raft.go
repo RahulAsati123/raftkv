@@ -870,3 +870,41 @@ func (rf *Raft) debugf(format string, a ...any) {
 		rf.cfg.Logger.Printf("[peer %d term %d %s] %s", rf.me, rf.currentTerm, rf.role, fmt.Sprintf(format, a...))
 	}
 }
+
+// Status is a point-in-time view of a peer, for dashboards and demos.
+type Status struct {
+	ID          int
+	Term        int
+	Role        string
+	LeaderHint  int
+	LastIndex   int
+	CommitIndex int
+	LastApplied int
+	SnapIndex   int
+}
+
+func (rf *Raft) Status() Status {
+	rf.mu.Lock()
+	defer rf.mu.Unlock()
+	hint := rf.leaderID
+	if rf.role == leader {
+		hint = rf.me
+	}
+	return Status{
+		ID: rf.me, Term: rf.currentTerm, Role: rf.role.String(), LeaderHint: hint,
+		LastIndex: rf.lastIndex(), CommitIndex: rf.commitIndex,
+		LastApplied: rf.lastApplied, SnapIndex: rf.snapIndex(),
+	}
+}
+
+// LogTail returns a copy of the last n log entries (fewer if the log after
+// the snapshot is shorter).
+func (rf *Raft) LogTail(n int) []LogEntry {
+	rf.mu.Lock()
+	defer rf.mu.Unlock()
+	start := len(rf.log) - n
+	if start < 1 {
+		start = 1
+	}
+	return append([]LogEntry(nil), rf.log[start:]...)
+}
